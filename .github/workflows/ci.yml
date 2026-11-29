@@ -1,0 +1,32 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Neovim and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y neovim
+          python -m pip install -r skills/nudge/scripts/requirements.txt
+          nvim --version
+      - name: Test (including isolated Neovim integration)
+        run: python -m unittest discover -s tests -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check package contents
+        run: npm pack --dry-run

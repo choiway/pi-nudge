@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Nudge: data-only Neovim socket RPC. Python 3.9+, msgpack, Neovim 0.9+."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+
+
+class Failure(Exception):
+    def __init__(self, code, message):
+        self.code, self.message = code, message
+
+
+# This source is constant. All user-controlled values arrive in the RPC args array.
+NAVIGATE = r'''
+local p, line, col, diff = ...
+local a = vim.api
+local mode = a.nvim_get_mode().mode
+if mode ~= 'n' then error('Nudge requires Normal mode; current mode: '..mode) end
+local win = a.nvim_get_current_win()
+if vim.fn.win_gettype(win) ~= '' then error('Nudge requires a normal editing window') end
+-- Loading must not execute modelines or user/plugin autocommands.
+local ei, ml = vim.o.eventignore, vim.o.modeline
+vim.o.eventignore, vim.o.modeline = 'all', false
+local ok, result = pcall(function()
+  local buf = vim.fn.bufadd(p)
+  vim.fn.bufload(buf)
+  if not a.nvim_buf_is_loaded(buf) then error('Could not load target buffer') end
+  if vim.bo[buf].buftype ~= '' then error('Target is not a regular file buffer') end
+  if diff and vim.bo[buf].modified then error('Unsaved target changes make diff coordinates unsafe') end
+  local count = a.nvim_buf_line_count(buf)
+  if line > count then error('Line exceeds buffer length ('..count..')') end
+  local text = a.nvim_buf_get_lines(buf, line-1, line, false)[1]
+  if col > math.max(1, #text) then error('Byte column exceeds line length') end
+  if col <= #text then
+    local byte = string.byte(text, col)
+    if byte >= 128 and byte < 192 then error('Column is inside a UTF-8 character') end
+  end
+  -- With bufhidden=hide a modified buffer survives even when 'hidden' is off.
+  local old = a.nvim_win_get_buf(win)
+  local bh = vim.bo[old].bufhidden
+  vim.bo[old].bufhidden = 'hide'
+  local switched, err = pcall(a.nvim_win_set_buf, win, buf)
+  if a.nvim_buf_is_valid(old) then vim.bo[old].bufhidden = bh end
+  if not switched then error(err) end
+  a.nvim_win_set_cursor(win, {line, col-1})
+  vim.cmd('normal! zvzz')
+  local cursor = a.nvim_win_get_cursor(win)
+  return {path=a.nvim_buf_get_name(buf), line=cursor[1], column=cursor[2]+1}
+end)
+vim.o.eventignore, vim.o.modeline = ei, ml
+if not ok then error(result) end
+return result
+'''
+POSITION = r'''
+local a = vim.api
+local c = a.nvim_win_get_cursor(0)
+return {path=a.nvim_buf_get_name(0), line=c[1]}
+'''
+
+
+class RPC:
+    def __init__(self, address):
+        try:
+            import msgpack
+        except ImportError:
+            raise Failure(3, 'Missing dependency: install msgpack with this Python: '
+                          'python3 -m pip install "msgpack>=1.0,<2"')
+        self.msgpack = msgpack
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(5)
+        self.unpacker = msgpack.Unpacker(raw=False)
+        self.seq = 0
+        try:
+            self.sock.connect(address)
+        except OSError as exc:
+            self.sock.close()
+            raise Failure(5, 'Cannot connect to Neovim socket %r: %s' % (address, exc))
+
+    def call(self, method, args):
+        self.seq += 1
+        try:
+            self.sock.sendall(self.msgpack.packb([0, self.seq, method, args], use_bin_type=True))
+            while True:
+                for msg in self.unpacker:
+                    if msg[0] == 1 and msg[1] == self.seq:
+                        if msg[2] is not None:
+                            raise Failure(6, 'Neovim navigation failed: %s' % (msg[2],))
+                        return msg[3]
+                data = self.sock.recv(65536)
+                if not data:
+                    raise Failure(5, 'Neovim disconnected before replying')
+                self.unpacker.feed(data)
+        except (OSError, ValueError) as exc:
+            raise Failure(5, 'Neovim RPC failed (request may have executed): %s' % exc)
+
+    def close(self):
+        self.sock.close()
+
+
+def positive(value):
+    try:
+        n = int(value)
+        if 0 < n <= 2147483647:
+            return n
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError('must be a 1-based integer between 1 and 2147483647')
+
+
+def parser():
+    p = argparse.ArgumentParser(description='Nudge — Type here. Navigate there.', epilog=(
+        'Columns are 1-based UTF-8 byte offsets. No files are written. '
+        'Exit codes: 2 arguments, 3 dependency, 4 path, 5 socket/RPC, '
+        '6 navigation/no next hunk, 7 Git. Options precede -- for dash-leading paths.'))
+    p.add_argument('--project', default=os.getcwd(), help='active project root (default: caller cwd)')
+    p.add_argument('--socket', default=os.environ.get('NVIM_REVIEW_SOCKET', '/tmp/nvim-review.sock'),
+                   help='Neovim Unix socket (default: NVIM_REVIEW_SOCKET or /tmp/nvim-review.sock)')
+    sub = p.add_subparsers(dest='command', required=True)
+    op = sub.add_parser('open', help='open a file and center its cursor')
+    op.add_argument('--line', type=positive, default=1)
+    op.add_argument('--column', type=positive, default=1)
+    op.add_argument('file')
+    for command in ('hunks', 'next'):
+        sp = sub.add_parser(command, help='list diff hunks as JSON' if command == 'hunks'
+                            else 'navigate to next hunk in this file (no wrapping)')
+        sp.add_argument('--staged', action='store_true', help='HEAD → index, rather than index → worktree')
+        sp.add_argument('file')
+    return p
+
+
+def resolve(project, file, must_exist=True):
+    root = Path(project).resolve()
+    if not root.is_dir():
+        raise Failure(4, 'Project directory does not exist: %s' % root)
+    path = Path(file)
+    path = (root / path).resolve()
+    if must_exist and not path.is_file():
+        raise Failure(4, 'Target is not an existing regular file: %s' % path)
+    return root, path
+
+
+def git(root, *args, allow_one=False):
+    if not shutil.which('git'):
+        raise Failure(3, 'Missing dependency: git is required for hunks/next')
+    proc = subprocess.run(['git', '-C', str(root), *args], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE)
+    if proc.returncode != 0 and not (allow_one and proc.returncode == 1):
+        raise Failure(7, 'Git failed: %s' % proc.stderr.decode('utf-8', 'replace').strip())
+    return proc
+
+
+def diff_hunks(root, path, staged):
+    top = Path(os.fsdecode(git(root, 'rev-parse', '--show-toplevel').stdout).rstrip('\n'))
+    try:
+        relative = path.relative_to(top)
+    except ValueError:
+        raise Failure(7, 'Hunk target is outside the Git working tree')
+    spec = ':(literal)' + str(relative)
+    tracked = git(top, 'ls-files', '-z', '--', spec).stdout
+    if not tracked:
+        raise Failure(7, 'Untracked or absent from index: use open at line 1; no Git hunks available')
+    args = ['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=0']
+    if staged:
+        args.append('--cached')
+    diff = git(top, *args, '--', spec).stdout
+    result = []
+    for match in re.finditer(rb'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@', diff, re.M):
+        old, old_n, new, new_n = match.groups()
+        result.append({'old_start': int(old), 'old_count': int(old_n or b'1'),
+                       'new_start': int(new), 'new_count': int(new_n or b'1'),
+                       'line': max(1, int(new))})
+    return top, spec, result
+
+
+def run(argv=None):
+    args = parser().parse_args(argv)
+    root, path = resolve(args.project, args.file, args.command == 'open')
+    hunks = None
+    if args.command != 'open':
+        top, spec, hunks = diff_hunks(root, path, args.staged)
+        if args.command == 'hunks':
+            return {'path': str(path), 'coordinates': 'index' if args.staged else 'worktree',
+                    'hunks': hunks}
+        if not path.is_file():
+            raise Failure(4, 'Deleted file: no worktree destination; use Git diff to review the deletion')
+        if args.staged and git(top, 'diff', '--no-ext-diff', '--no-textconv', '--quiet',
+                               '--', spec, allow_one=True).returncode:
+            raise Failure(7, 'Staged navigation refused: unstaged changes make index coordinates unsafe')
+        if not hunks:
+            raise Failure(6, 'No navigable text hunks (clean file, mode-only change, or binary diff)')
+    rpc = RPC(args.socket)
+    try:
+        if args.command == 'next':
+            pos = rpc.call('nvim_exec_lua', [POSITION, []])
+            after = pos['line'] if pos['path'] and Path(pos['path']).resolve() == path else 0
+            choices = [h for h in hunks if h['line'] > after]
+            if not choices:
+                raise Failure(6, 'No next hunk after current cursor; no wrapping')
+            line, column = choices[0]['line'], 1
+        else:
+            line, column = args.line, args.column
+        return rpc.call('nvim_exec_lua', [NAVIGATE, [str(path), line, column, args.command == 'next']])
+    finally:
+        rpc.close()
+
+
+def main():
+    try:
+        print(json.dumps(run(), ensure_ascii=True))
+    except Failure as exc:
+        print('nudge: ' + exc.message, file=sys.stderr)
+        return exc.code
+    except (OSError, ValueError) as exc:
+        print('nudge: ' + str(exc), file=sys.stderr)
+        return 4
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

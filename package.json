@@ -1,0 +1,9 @@
+{
+  "name": "pi-nudge",
+  "version": "0.1.0",
+  "description": "Type here. Navigate there. Navigate an existing Neovim instance from Pi.",
+  "license": "MIT",
+  "keywords": ["pi-package"],
+  "files": ["skills", "README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "RELEASING.md"],
+  "pi": { "skills": ["./skills"] }
+}
